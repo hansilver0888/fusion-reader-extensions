@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         包子漫畫
-// @version      v1.1.0
+// @version      v1.1.1
 // @author       FusionReader
 // @lang         zh-tw
 // @license      MIT
@@ -41,6 +41,12 @@ const ENTRY_CANDIDATES = [
   'https://www.kukuc.co',
 ];
 const MIRROR_HOSTS = /^(?:[a-z0-9-]+\.)*(?:twmanga\.com|webmota\.com|dinnerku\.com|kukuc\.co)$/i;
+// The Traditional Chinese public reader exposes complete chapters. The
+// Simplified Chinese reader can return a single app-download poster as a page.
+const READER_ENTRIES = ['https://www.twmanga.com', 'https://www.webmota.com'];
+const READER_ORIGIN = /^https:\/\/www\.(?:twbzmg|twmanga|webmota)\.com(?=\/|$)/i;
+const READER_APP_NOTICE = /[請请]\s*在\s*包子漫[畫画]\s*APP\s*[內内]\s*[閱阅][讀读]/i;
+const READER_PART_TITLE = /[（(](\d+)\s*\/\s*(\d+)[)）](?=\s*(?:[-–|]|$))/;
 // /list/new and /search ignore a page parameter (they are single pages), while
 // /classify accepts &page=N on top of its filters — checked 2026-11-01.
 const SECTIONS = [
@@ -384,34 +390,112 @@ export default class extends Extension {
 
   async watch(url) {
     const path = this.chapterPath(url);
-    const html = await this.page(path);
-
-    const images = [];
-    const seen = new Set();
-    const push = (value) => {
-      const image = this.absolute(value);
-      if (!image || seen.has(image)) return;
-      if (!/\.(?:jpe?g|png|webp|avif)(?:\?|$)/i.test(image)) return;
-      seen.add(image);
-      images.push(image);
-    };
-
-    // the reader page lists every comic page as an <amp-img src>
-    for (const tag of html.match(/<amp-img\b[^>]*>/gi) || []) {
-      const src = this.attrValue(tag, 'src');
-      if (src && /\/scomic\//i.test(src)) push(src);
-    }
-    if (!images.length) {
-      for (const match of html.matchAll(/https?:\/\/[^"'\s<>]*\/scomic\/[^"'\s<>]*\.(?:jpe?g|png|webp)/gi)) {
-        push(match[0]);
+    // Do not reuse the catalogue's cached HTML or selected locale for reading.
+    let appOnly = false;
+    for (const site of READER_ENTRIES) {
+      try {
+        const chapter = await this.readChapter(site, path);
+        if (chapter) return chapter;
+        appOnly = true;
+      } catch (_) {
+        // A complete chapter may still be available on the other public route.
       }
     }
-    if (!images.length) {
-      throw new Error('這一話沒有取到頁面圖片，站點可能改版或章節已下架。');
+    if (appOnly) {
+      throw new Error('網站提示這一話僅可在包子漫畫 App 內閱讀，公開網頁未提供完整正文。');
+    }
+    throw new Error('沒有取到頁面圖片或章節分頁未載入完整，請稍後再試。');
+  }
+
+  async readChapter(site, path) {
+    const requestOptions = {
+      headers: {
+        'User-Agent': this.userAgent(),
+        Accept: 'text/html,*/*',
+        'Accept-Language': 'zh-TW,zh;q=0.9',
+      },
+      retry: false,
+      timeoutMs: 8000,
+    };
+    const pages = new Map();
+    let pageUrl = site + path;
+    let origin = '';
+    let title = '';
+    let totalParts = 1;
+    let chapterPath = '';
+    for (let part = 1; part <= totalParts; part++) {
+      const html = await this.requestText(pageUrl, requestOptions);
+      if (READER_APP_NOTICE.test(html)) return null;
+      const pageTitle = this.textOf((html.match(/<title>([\s\S]{0,240}?)<\/title>/i) || [])[1] || '');
+      const numbering = pageTitle.match(READER_PART_TITLE);
+      const chapterTitle = pageTitle.replace(READER_PART_TITLE, '');
+      if (part === 1) {
+        title = chapterTitle;
+        totalParts = numbering ? Number(numbering[2]) : 1;
+        if (totalParts < 1 || totalParts > 24) throw new Error('無效的章節分頁數');
+      }
+      if (chapterTitle !== title || (totalParts > 1 &&
+        (!numbering || Number(numbering[1]) !== part || Number(numbering[2]) !== totalParts))) {
+        throw new Error('章節分頁與目錄不符');
+      }
+
+      const links = html.match(/<link\b[^>]*>/gi) || [];
+      const canonical = links.find((tag) => this.attrValue(tag, 'rel').toLowerCase() === 'canonical');
+      const canonicalUrl = canonical ? this.attrValue(canonical, 'href') : '';
+      const base = READER_ORIGIN.test(canonicalUrl) ? canonicalUrl : pageUrl;
+      if (!origin) origin = (base.match(READER_ORIGIN) || [])[0];
+      const images = this.readerImages(html, base);
+      if (!images.length) throw new Error('沒有取到頁面圖片');
+      for (const image of images) {
+        // Consecutive HTML pages can repeat a few images, even across CDNs.
+        const key = image.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0];
+        if (!pages.has(key)) pages.set(key, image);
+      }
+      if (part < totalParts) {
+        const next = this.nextReaderPart(html, base, part + 1, chapterPath);
+        if (!next) throw new Error('未找到同一話的下一頁');
+        pageUrl = next.url;
+        chapterPath = next.path;
+        if (part === 1) origin = pageUrl.match(READER_ORIGIN)[0];
+      }
     }
     return {
-      title: this.textOf((html.match(/<title>([\s\S]{0,120}?)<\/title>/i) || [])[1] || ''),
-      urls: images,
+      title,
+      urls: Array.from(pages.values()),
+      headers: { Referer: `${origin}/` },
     };
+  }
+
+  readerImages(html, base) {
+    const validImage = (url) => /^https:\/\/[^/]+\/scomic\/[^?#]+\.(?:jpe?g|png|webp|avif)(?:[?#]|$)/i.test(url);
+    // The public browser reader uses this CDN route for legacy s1 links.
+    const publicCdnUrl = (url) => url.replace(/^https:\/\/s1\.bzcdn\.net\/scomic\//i,
+      'https://s1-rsa1-usla.bzcdn.net/scomic/');
+    const images = [];
+    for (const tag of html.match(/<(?:amp-img|img)\b[^>]*>/gi) || []) {
+      const value = this.attrValue(tag, 'src') || this.attrValue(tag, 'data-src');
+      if (!value) continue;
+      const image = this.absoluteUrl(base, value);
+      if (validImage(image)) images.push(publicCdnUrl(image));
+    }
+    if (images.length) return images;
+    return Array.from(html.matchAll(/https:\/\/[^"'\s<>]+\/scomic\/[^"'\s<>]+/gi), (entry) => entry[0])
+      .filter(validImage).map(publicCdnUrl);
+  }
+
+  nextReaderPart(html, base, expected, chapterPath) {
+    for (const link of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+      if (!/下一[頁页]/.test(this.textOf(link[2]))) continue;
+      const href = this.attrValue(link[1], 'href');
+      if (!href) continue;
+      const url = this.absoluteUrl(base, href);
+      const host = url.match(READER_ORIGIN);
+      if (!host) continue;
+      const match = url.slice(host[0].length).match(/^(\/comic\/chapter\/[^/?#]+\/\d+_\d+)_(\d+)\.html(?:[?#]|$)/i);
+      if (match && Number(match[2]) === expected && (!chapterPath || match[1] === chapterPath)) {
+        return { url, path: match[1] };
+      }
+    }
+    return null;
   }
 }

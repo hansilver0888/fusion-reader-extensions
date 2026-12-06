@@ -215,8 +215,8 @@ test('watch collects the reader pages in order', async () => {
   routes(source, (url) => (url.includes('/page_direct') ? readerPage({ pages: 4 }) : undefined));
   const result = await source.watch('/user/page_direct?comic_id=silingfashiwojishitianzai&section_slot=0&chapter_slot=0');
   assert.equal(result.urls.length, 4);
-  assert.equal(result.urls[0], 'https://s1.bzcdn.net/scomic/silingfashiwojishitianzai/0/286-4qdm/1.jpg');
-  assert.equal(result.urls[3], 'https://s1.bzcdn.net/scomic/silingfashiwojishitianzai/0/286-4qdm/4.jpg');
+  assert.equal(result.urls[0], 'https://s1-rsa1-usla.bzcdn.net/scomic/silingfashiwojishitianzai/0/286-4qdm/1.jpg');
+  assert.equal(result.urls[3], 'https://s1-rsa1-usla.bzcdn.net/scomic/silingfashiwojishitianzai/0/286-4qdm/4.jpg');
   assert.match(result.title, /包子漫畫/);
 });
 
@@ -233,6 +233,57 @@ test('watch reports a chapter without pages', async () => {
   const source = extension();
   routes(source, (url) => (url.includes('/page_direct') ? '<!doctype html><html><body><p>已下架</p></body></html>' : undefined));
   await assert.rejects(source.watch('/user/page_direct?comic_id=x&section_slot=0&chapter_slot=0'), /沒有取到頁面圖片/);
+});
+
+const newChapterPath = '/user/page_direct?comic_id=sample-comic&section_slot=0&chapter_slot=0';
+const partTwoUrl = 'https://www.twbzmg.com/comic/chapter/sample-comic/0_0_2.html';
+const readerPart = (number, images, { next = '', cdn = 's1.bzcdn.net' } = {}) => `
+  <html><head><title>第01話(${number}/2) - 範例作品 - 包子漫畫</title></head><body>
+  ${images.map((image) => `<amp-img src="https://${cdn}/scomic/sample-comic/0/1-example/${image}.jpg"></amp-img>`).join('')}
+  <a href="https://www.twbzmg.com/comic/chapter/sample-comic/0_1.html">下一話</a>
+  ${next ? `<a href="${next}"><span>點擊進入下一頁</span></a>` : ''}
+  </body></html>`;
+
+test('watch on a Simplified Chinese catalogue reads the public Traditional Chinese chapter and joins overlapping parts', async () => {
+  const source = extension();
+  const log = routes(source, (url) => {
+    if (url === 'https://www.twmanga.com/list/new') return '<html>maintenance</html>';
+    if (url === `https://www.twmanga.com${newChapterPath}`) return readerPart(1, [1, 2, 3], { next: partTwoUrl });
+    if (url === partTwoUrl) return readerPart(2, [3, 4], { cdn: 's2.bzcdn.net' });
+    return undefined;
+  });
+  await source.latest(1, '0');
+  assert.equal(source.currentSite(), 'https://cn.twmanga.com');
+  const watch = await source.watch(`https://cn.twmanga.com${newChapterPath}`);
+  assert.deepEqual(Array.from(watch.urls, (url) => url.split('/').at(-1)), ['1.jpg', '2.jpg', '3.jpg', '4.jpg']);
+  assert.equal(watch.headers.Referer, 'https://www.twbzmg.com/');
+  assert.match(watch.title, /第01話 - 範例作品/);
+  assert.deepEqual(log.filter(({ url }) => !url.endsWith('/list/new')).map(({ url }) => url),
+    [`https://www.twmanga.com${newChapterPath}`, partTwoUrl]);
+});
+
+test('watch treats an App notice with an image as unavailable and checks the other public route', async () => {
+  const source = extension();
+  const notice = '<p>请在包子漫画APP内阅读最新章节哦</p>' + readerPage({ pages: 1 });
+  const log = routes(source, (url) => url.startsWith('https://www.twmanga.com') ? notice : readerPage({ pages: 3 }));
+  assert.equal((await source.watch(newChapterPath)).urls.length, 3);
+  assert.deepEqual(log.hosts(), ['www.twmanga.com', 'www.webmota.com']);
+  routes(source, () => notice);
+  await assert.rejects(source.watch(newChapterPath), /僅可在包子漫畫 App/);
+});
+
+test('watch reports an incomplete chapter if no route yields all parts', async () => {
+  const source = extension();
+  const log = routes(source, () => readerPart(1, [1, 2], { next: partTwoUrl }));
+  await assert.rejects(source.watch(newChapterPath), /章節分頁未載入完整/);
+  assert.equal(log.filter(({ url }) => url === partTwoUrl).length, 2);
+});
+
+test('chapter continuation never follows a next-page label to an unknown host', async () => {
+  const source = extension();
+  const log = routes(source, () => readerPart(1, [1, 2], { next: partTwoUrl.replace('www.twbzmg.com', 'other.example') }));
+  await assert.rejects(source.watch(newChapterPath), /章節分頁未載入完整/);
+  assert.deepEqual(log.hosts(), ['www.twmanga.com', 'www.webmota.com']);
 });
 
 test('work urls are validated before any request', () => {
