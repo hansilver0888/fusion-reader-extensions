@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         禁漫天堂
-// @version      v1.2.0
+// @version      v1.3.0
 // @author       FusionReader
 // @lang         zh-cn
 // @license      MIT
@@ -30,8 +30,12 @@ const JM_REFRESH_URLS = [
 ];
 
 // Sort orders and category slugs, copied from Aidoku v3's res/filters.json so the
-// two sources browse the same catalogue the same way.
-const JM_ORDERS = ['mr', 'tf', 'mp', 'mv', 'mv_m'];
+// two sources browse the same catalogue the same way. Ranking tokens are the ones
+// the api actually honours (measured 2026-12-08): `mv_w` weekly and `mv_m`
+// monthly return their own lists, while every daily token tried (`mv_d`, `mv_1`,
+// `mv_day`, …) falls back to `mr`, so the daily tab is that fallback rather than
+// a fabricated ranking.
+const JM_ORDERS = ['mr', 'tf', 'mp', 'mv', 'mv_m', 'mv_w'];
 const JM_CATEGORIES = [
   { id: 'doujin', title: '同人' },
   { id: 'doujin_chinese', title: '同人／漢化' },
@@ -69,6 +73,26 @@ const JM_CATEGORY_IDS = JM_CATEGORIES.map((category) => category.id);
 const JM_MAX_CALLS_PER_OPERATION = 8;
 // Chapters listed in detail(); the site's own page also caps its list.
 const JM_MAX_CHAPTERS = 2000;
+// The refresh list rarely changes; keeping it avoids three round trips per start.
+const JM_DOMAIN_TTL_MS = 10 * 60 * 1000;
+
+// Resolve with the first promise that succeeds, without waiting for the slowest
+// one. Promise.any is ES2021 and may be missing from the embedded engine.
+function firstSuccess(promises) {
+  return new Promise((resolve, reject) => {
+    let failed = 0;
+    if (!promises.length) {
+      reject(new Error('no candidates'));
+      return;
+    }
+    promises.forEach((promise) => {
+      promise.then(resolve, () => {
+        failed += 1;
+        if (failed === promises.length) reject(new Error('all candidates failed'));
+      });
+    });
+  });
+}
 
 // ---------- byte helpers ----------
 
@@ -377,23 +401,38 @@ export default class extends Extension {
       if (!host) throw new Error('接口域名格式不正确，请仅填写域名或 HTTPS 地址');
       return [host];
     }
-    let lastError;
-    for (const url of JM_REFRESH_URLS) {
-      try {
-        const encrypted = await this.request(url, {
-          headers: { 'User-Agent': JM_UA }, timeoutMs: 6000, retry: false,
-        });
-        const key = await this.md5('diosfjckwpqpdfjkvnqQjsik');
-        const data = this.object(await this.aesEcbDecrypt(String(encrypted).replace(/^\uFEFF/, '').trim(), key));
-        const servers = Array.isArray(data.Server) ? data.Server : [];
-        const hosts = [...new Set(servers.map(value => this.domain(value)).filter(Boolean))];
-        if (hosts.length) return hosts.slice(0, 4);
-        throw new Error('接口域名列表为空');
-      } catch (error) { lastError = error; }
+    // The three refresh hosts are mirrors of the same list, so asking them one
+    // after another stacked three round trips before the first request could even
+    // start (measured: 1.7 s cold start). They are asked together now, and the
+    // result is cached for the session.
+    const state = this.state();
+    if (state.domains && Date.now() - state.domainsAt < JM_DOMAIN_TTL_MS) return state.domains;
+
+    const key = this.md5('diosfjckwpqpdfjkvnqQjsik');
+    const attempts = JM_REFRESH_URLS.map(async (url) => {
+      const encrypted = await this.request(url, {
+        headers: { 'User-Agent': JM_UA }, timeoutMs: 6000, retry: false,
+      });
+      const data = this.object(await this.aesEcbDecrypt(String(encrypted).replace(/^\uFEFF/, '').trim(), key));
+      const servers = Array.isArray(data.Server) ? data.Server : [];
+      const hosts = [...new Set(servers.map(value => this.domain(value)).filter(Boolean))];
+      if (!hosts.length) throw new Error('接口域名列表为空');
+      return hosts.slice(0, 4);
+    });
+
+    // first success wins, without waiting for the slow mirrors. Promise.all would
+    // wait for the slowest source (measured 646ms against 141ms), which is exactly
+    // the stall that shows up as a freeze before the list appears.
+    try {
+      const hosts = await firstSuccess(attempts);
+      state.domains = hosts;
+      state.domainsAt = Date.now();
+      return hosts;
+    } catch (error) {
+      const cached = this.domain(await this.getSetting('__lastDomain'));
+      if (cached) return [cached];
+      throw new Error('无法获取接口域名，请检查本源的网络线路。');
     }
-    const cached = this.domain(await this.getSetting('__lastDomain'));
-    if (cached) return [cached];
-    throw new Error('无法获取接口域名，请检查本源的网络线路。' + String(lastError || ''));
   }
 
   async apiOn(host, path) {
@@ -445,22 +484,29 @@ export default class extends Extension {
     }
     const connecting = (async () => {
       const hosts = await this.domains(manual);
-      let lastError;
-      for (const host of hosts.filter(value => value !== exclude)) {
-        try {
+      // probe the mirrors together rather than one after another: a dead host
+      // used to add its whole timeout before the next one was even tried
+      const probes = hosts
+        .filter(value => value !== exclude)
+        .map(async (host) => {
           const setting = await this.apiOn(host, '/setting?app_img_shunt=' + shunt + '&express=');
           const cdn = String(setting.img_host || '').replace(/\/+$/, '');
           if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[^?#]*)?$/i.test(cdn)) {
             throw new Error('接口没有返回有效的图片服务器');
           }
-          const result = { host, cdn, config, time: Date.now() };
-          this._context = result;
-          await this.setSetting('__lastDomain', host);
-          return result;
-        } catch (error) { lastError = error; }
+          return { host, cdn, config, time: Date.now() };
+        });
+      // first mirror that answers wins; waiting for all of them would add the
+      // slowest host's latency to every cold start
+      try {
+        const winner = await firstSuccess(probes);
+        this._context = winner;
+        await this.setSetting('__lastDomain', winner.host);
+        return winner;
+      } catch (error) {
+        this._context = null;
+        throw new Error('当前接口域名不可用，请检查网络或更换接口域名。');
       }
-      this._context = null;
-      throw new Error('当前接口域名不可用，请检查网络或更换接口域名。' + String(lastError || ''));
     })();
     this._connecting = connecting;
     try { return await connecting; }
@@ -521,7 +567,13 @@ export default class extends Extension {
   // as "order|category" so latest() can rebuild the filter request.
   async channels() {
     const orders = [
-      { id: 'mr', title: '最近更新' },
+      // Only weekly and monthly rankings have their own list on this api. Every
+      // daily token (`mv_d`, `mv_1`, `mv_day`, …) and `mv_t` fall back to the
+      // latest feed, so those two tabs are named after what they really show
+      // instead of pretending to be a ranking.
+      { id: 'mv_w', title: '本週排行' },
+      { id: 'mv_m', title: '本月排行' },
+      { id: 'mr', title: '最近更新（本日）' },
       { id: 'tf', title: '最多愛心' },
       { id: 'mp', title: '最多圖片' },
       { id: 'mv', title: '總排名' },

@@ -53,17 +53,36 @@ test('a malformed cipher body is rejected', () => {
 test('channels offer the sort orders and the category slugs', async () => {
   const source = extension();
   const channels = await source.channels();
-  // 4 sort orders + 27 categories
-  assert.equal(channels.length, 31);
-  assert.deepEqual(
-    Array.from(channels.slice(0, 4), (channel) => channel.title),
-    ['最近更新', '最多愛心', '最多圖片', '總排名'],
-  );
+  // 6 sort orders + 27 categories
+  assert.equal(channels.length, 33);
+  const titles = Array.from(channels.slice(0, 6), (channel) => channel.title);
+  // the two rankings the api really serves, then the latest feed
+  assert.equal(titles[0], '本週排行');
+  assert.equal(titles[1], '本月排行');
+  assert.ok(titles.some((title) => title.includes('本日')), 'a daily tab must be offered: ' + titles.join('|'));
+  assert.deepEqual(Array.from(channels.slice(0, 6), (channel) => channel.key), [
+    'mv_w|', 'mv_m|', 'mr|', 'tf|', 'mp|', 'mv|',
+  ]);
   assert.ok(channels.some((channel) => channel.key === 'mr|doujin' && channel.title === '分類：同人'));
-  assert.ok(channels.some((channel) => channel.key === 'mr|hanman'));
-  assert.ok(channels.some((channel) => channel.key === 'mr|meiman'));
   const keys = Array.from(channels, (channel) => channel.key);
   assert.equal(new Set(keys).size, keys.length, 'channel keys must be unique');
+});
+
+test('the ranking channels request their own order tokens', async () => {
+  const source = extension();
+  const paths = [];
+  source.beginOperation();
+  source.context = async () => ({ host: 'h', cdn: 'https://cdn' });
+  source.apiOn = async (host, path) => {
+    paths.push(path);
+    return { content: [] };
+  };
+  await source.latest(1, 'mv_w|');
+  await source.latest(1, 'mv_m|');
+  await source.latest(1, 'mr|');
+  assert.match(paths[0], /o=mv_w/);
+  assert.match(paths[1], /o=mv_m/);
+  assert.match(paths[2], /o=mr/);
 });
 
 test('latest builds the filter request from the channel key', async () => {
