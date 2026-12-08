@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         禁漫天堂
-// @version      v1.0.0
+// @version      v1.1.0
 // @author       FusionReader
 // @lang         zh-cn
 // @license      MIT
@@ -24,9 +24,280 @@ const JM_HEADERS = {
   Accept: '*/*',
 };
 const JM_REFRESH_URLS = [
-  'https://rup4a04-c01.tos-ap-southeast-1.bytepluses.com/newsvr-2025.txt',
   'https://rup4a04-c02.tos-cn-hongkong.bytepluses.com/newsvr-2025.txt',
+  'https://rup4a04-c01.tos-ap-southeast-1.bytepluses.com/newsvr-2025.txt',
+  'https://rup4a04-c03.tos-cn-beijing.bytepluses.com.cn/newsvr-2025.txt',
 ];
+
+// Sort orders and category slugs, copied from Aidoku v3's res/filters.json so the
+// two sources browse the same catalogue the same way.
+const JM_ORDERS = ['mr', 'tf', 'mp', 'mv', 'mv_m'];
+const JM_CATEGORIES = [
+  { id: 'doujin', title: '同人' },
+  { id: 'doujin_chinese', title: '同人／漢化' },
+  { id: 'doujin_japanese', title: '同人／日語' },
+  { id: 'doujin_CG', title: '同人／CG圖集' },
+  { id: 'doujin_coloring', title: '同人／禁漫上色' },
+  { id: 'single', title: '單本' },
+  { id: 'single_chinese', title: '單本／漢化' },
+  { id: 'single_japanese', title: '單本／日語' },
+  { id: 'single_youth', title: '單本／青年漫' },
+  { id: 'single_coloring', title: '單本／禁漫上色' },
+  { id: 'short', title: '短篇' },
+  { id: 'short_chinese', title: '短篇／漢化' },
+  { id: 'short_japanese', title: '短篇／日語' },
+  { id: 'short_coloring', title: '短篇／禁漫上色' },
+  { id: 'another', title: '其他類' },
+  { id: 'another_other', title: '其他類／其他漫畫' },
+  { id: 'another_3d', title: '其他類／3D' },
+  { id: 'another_cosplay', title: '其他類／角色扮演' },
+  { id: 'hanman', title: '韓漫' },
+  { id: 'hanman_chinese', title: '韓漫／漢化' },
+  { id: 'meiman', title: 'English Manga' },
+  { id: 'meiman_irodori', title: 'English／IRODORI' },
+  { id: 'meiman_fakku', title: 'English／FAKKU' },
+  { id: 'meiman_18scan', title: 'English／18scan' },
+  { id: 'meiman_manhwa', title: 'English／Manhwa' },
+  { id: 'meiman_comic', title: 'English／Comic' },
+  { id: 'meiman_other', title: 'English／Other' },
+];
+const JM_CATEGORY_IDS = JM_CATEGORIES.map((category) => category.id);
+
+// ---------- byte helpers ----------
+
+function textToBytes(text) {
+  const out = [];
+  for (let i = 0; i < text.length; i += 1) {
+    let code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        i += 1;
+      }
+    }
+    if (code < 0x80) out.push(code);
+    else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code < 0x10000) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+  }
+  return Uint8Array.from(out);
+}
+
+function bytesToText(bytes) {
+  let out = '';
+  let i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i];
+    if (b < 0x80) { out += String.fromCharCode(b); i += 1; }
+    else if (b >= 0xc0 && b < 0xe0 && i + 1 < bytes.length) { out += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i + 1] & 0x3f)); i += 2; }
+    else if (b >= 0xe0 && b < 0xf0 && i + 2 < bytes.length) { out += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f)); i += 3; }
+    else if (b >= 0xf0 && i + 3 < bytes.length) { const cp = ((b & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f); out += cp >= 0x10000 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '\ufffd'; i += 4; }
+    else { out += '\ufffd'; i += 1; }
+  }
+  return out;
+}
+
+function base64ToBytes(base64) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const clean = String(base64).replace(/[^A-Za-z0-9+/=]/g, '');
+  const out = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = alphabet.indexOf(clean[i]);
+    const c1 = alphabet.indexOf(clean[i + 1]);
+    const c2 = alphabet.indexOf(clean[i + 2]);
+    const c3 = alphabet.indexOf(clean[i + 3]);
+    if (c0 < 0 || c1 < 0) break;
+    out.push((c0 << 2) | (c1 >> 4));
+    if (c2 >= 0) out.push(((c1 & 0x0f) << 4) | (c2 >> 2));
+    if (c3 >= 0) out.push(((c2 & 0x03) << 6) | c3);
+  }
+  return Uint8Array.from(out);
+}
+
+// ---------- md5 (RFC 1321) ----------
+
+function md5Hex(input) {
+  const bytes = textToBytes(input);
+  const length = bytes.length;
+  const withPad = new Uint8Array((((length + 8) >> 6) + 1) * 64);
+  withPad.set(bytes);
+  withPad[length] = 0x80;
+  const bitLength = length * 8;
+  const view = new DataView(withPad.buffer);
+  view.setUint32(withPad.length - 8, bitLength >>> 0, true);
+  view.setUint32(withPad.length - 4, Math.floor(bitLength / 0x100000000), true);
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const shifts = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const k = new Uint32Array(64);
+  for (let i = 0; i < 64; i += 1) k[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+
+  for (let offset = 0; offset < withPad.length; offset += 64) {
+    const m = new Uint32Array(16);
+    for (let i = 0; i < 16; i += 1) m[i] = view.getUint32(offset + i * 4, true);
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    for (let i = 0; i < 64; i += 1) {
+      let f;
+      let g;
+      if (i < 16) { f = (b & c) | (~b & d); g = i; }
+      else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+      else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+      else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+      const sum = (a + f + k[i] + m[g]) >>> 0;
+      const rotated = ((sum << shifts[i]) | (sum >>> (32 - shifts[i]))) >>> 0;
+      a = d;
+      d = c;
+      c = b;
+      b = (b + rotated) >>> 0;
+    }
+    a0 = (a0 + a) >>> 0;
+    b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0;
+    d0 = (d0 + d) >>> 0;
+  }
+
+  const hex = (value) => {
+    let out = '';
+    for (let i = 0; i < 4; i += 1) out += ((value >>> (i * 8)) & 0xff).toString(16).padStart(2, '0');
+    return out;
+  };
+  return hex(a0) + hex(b0) + hex(c0) + hex(d0);
+}
+
+// ---------- aes-256 decrypt (FIPS-197), ecb ----------
+
+const AES_SBOX = new Uint8Array(256);
+const AES_INV_SBOX = new Uint8Array(256);
+(function buildAesSBoxes() {
+  const rotl8 = (x, shift) => ((x << shift) | (x >>> (8 - shift))) & 0xff;
+  let p = 1;
+  let q = 1;
+  do {
+    p = (p ^ ((p << 1) & 0xff) ^ (p & 0x80 ? 0x1b : 0)) & 0xff;
+    q ^= (q << 1) & 0xff;
+    q ^= (q << 2) & 0xff;
+    q ^= (q << 4) & 0xff;
+    q &= 0xff;
+    if (q & 0x80) q ^= 0x09;
+    const value = (q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4) ^ 0x63) & 0xff;
+    AES_SBOX[p] = value;
+    AES_INV_SBOX[value] = p;
+  } while (p !== 1);
+  AES_SBOX[0] = 0x63;
+  AES_INV_SBOX[0x63] = 0;
+})();
+
+function aesXtime(value) {
+  return ((value << 1) ^ (value & 0x80 ? 0x1b : 0)) & 0xff;
+}
+
+function aesMul(a, b) {
+  let result = 0;
+  let x = a;
+  let y = b;
+  while (y) {
+    if (y & 1) result ^= x;
+    x = aesXtime(x);
+    y >>= 1;
+  }
+  return result & 0xff;
+}
+
+// aes-256 key schedule: 14 rounds, 240 bytes
+function aesExpandKey256(key) {
+  const rounds = 14;
+  const schedule = new Uint8Array(16 * (rounds + 1));
+  schedule.set(key, 0);
+  let rcon = 1;
+  const totalWords = 4 * (rounds + 1);
+  const words = new Uint8Array(totalWords * 4);
+  words.set(key, 0);
+  for (let word = 8; word < totalWords; word += 1) {
+    const prev = (word - 1) * 4;
+    let t0 = words[prev];
+    let t1 = words[prev + 1];
+    let t2 = words[prev + 2];
+    let t3 = words[prev + 3];
+    if (word % 8 === 0) {
+      // rotate + sub + rcon
+      const rotated = [t1, t2, t3, t0];
+      t0 = AES_SBOX[rotated[0]] ^ rcon;
+      t1 = AES_SBOX[rotated[1]];
+      t2 = AES_SBOX[rotated[2]];
+      t3 = AES_SBOX[rotated[3]];
+      rcon = aesXtime(rcon);
+    } else if (word % 8 === 4) {
+      t0 = AES_SBOX[t0];
+      t1 = AES_SBOX[t1];
+      t2 = AES_SBOX[t2];
+      t3 = AES_SBOX[t3];
+    }
+    const back = (word - 8) * 4;
+    words[word * 4] = words[back] ^ t0;
+    words[word * 4 + 1] = words[back + 1] ^ t1;
+    words[word * 4 + 2] = words[back + 2] ^ t2;
+    words[word * 4 + 3] = words[back + 3] ^ t3;
+  }
+  schedule.set(words, 0);
+  return schedule;
+}
+
+function aesAddRoundKey(state, schedule, round) {
+  const offset = round * 16;
+  for (let i = 0; i < 16; i += 1) state[i] ^= schedule[offset + i];
+}
+
+function aesInvShiftRows(state) {
+  const copy = state.slice();
+  for (let row = 1; row < 4; row += 1) {
+    for (let col = 0; col < 4; col += 1) state[row + 4 * col] = copy[row + 4 * ((col - row + 4) % 4)];
+  }
+}
+
+function aesInvSubBytes(state) {
+  for (let i = 0; i < 16; i += 1) state[i] = AES_INV_SBOX[state[i]];
+}
+
+function aesInvMixColumns(state) {
+  for (let col = 0; col < 4; col += 1) {
+    const i = 4 * col;
+    const a0 = state[i];
+    const a1 = state[i + 1];
+    const a2 = state[i + 2];
+    const a3 = state[i + 3];
+    state[i] = aesMul(a0, 14) ^ aesMul(a1, 11) ^ aesMul(a2, 13) ^ aesMul(a3, 9);
+    state[i + 1] = aesMul(a0, 9) ^ aesMul(a1, 14) ^ aesMul(a2, 11) ^ aesMul(a3, 13);
+    state[i + 2] = aesMul(a0, 13) ^ aesMul(a1, 9) ^ aesMul(a2, 14) ^ aesMul(a3, 11);
+    state[i + 3] = aesMul(a0, 11) ^ aesMul(a1, 13) ^ aesMul(a2, 9) ^ aesMul(a3, 14);
+  }
+}
+
+function aesDecryptBlock256(block, schedule) {
+  const state = Uint8Array.from(block);
+  aesAddRoundKey(state, schedule, 14);
+  for (let round = 13; round >= 1; round -= 1) {
+    aesInvShiftRows(state);
+    aesInvSubBytes(state);
+    aesAddRoundKey(state, schedule, round);
+    aesInvMixColumns(state);
+  }
+  aesInvShiftRows(state);
+  aesInvSubBytes(state);
+  aesAddRoundKey(state, schedule, 0);
+  return state;
+}
 
 export default class extends Extension {
   async load() {
@@ -78,11 +349,26 @@ export default class extends Extension {
   }
 
   async apiOn(host, path) {
+    // The api occasionally answers an empty body under load; one retry with a
+    // fresh timestamp turns that into a normal read instead of a failed chapter.
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await this.apiOnce(host, path);
+      } catch (error) {
+        lastError = error;
+        if (attempt === 0) await this.sleep(400);
+      }
+    }
+    throw lastError;
+  }
+
+  async apiOnce(host, path) {
     const ts = String(Math.floor(Date.now() / 1000));
     const token = await this.md5(ts + '18comicAPPContent');
     const outer = this.object(await this.request('https://' + host + path, {
       headers: { ...JM_HEADERS, token, tokenparam: ts + ',2.0.16' },
-      timeoutMs: 8000, retry: false,
+      timeoutMs: 15000, retry: false,
     }));
     if (!outer || (outer.code != null && Number(outer.code) !== 200)) {
       throw new Error('接口请求失败：' + String(outer && (outer.errorMsg || outer.msg || outer.message || outer.code) || '响应为空'));
@@ -145,6 +431,31 @@ export default class extends Extension {
 
   cover(cdn, id) { return cdn + '/media/albums/' + id + '_3x4.jpg'; }
 
+  // ---------- md5 (QuickJS has no crypto) ----------
+  // The api signs every request with md5(ts + secret) and encrypts responses with
+  // aes-256-ecb keyed by md5(ts + secret); both need md5, so it is implemented here.
+
+  md5(text) {
+    return md5Hex(String(text));
+  }
+
+  // aes-256-ecb, no padding handling beyond stripping pkcs7; input is base64
+  aesEcbDecrypt(base64, key) {
+    const cipher = base64ToBytes(String(base64));
+    if (!cipher.length || cipher.length % 16 !== 0) throw new Error('接口数据长度异常');
+    const keyBytes = textToBytes(String(key)).subarray(0, 32);
+    if (keyBytes.length !== 32) throw new Error('解密密钥长度异常');
+    const schedule = aesExpandKey256(keyBytes);
+    const out = new Uint8Array(cipher.length);
+    for (let offset = 0; offset < cipher.length; offset += 16) {
+      const block = aesDecryptBlock256(cipher.subarray(offset, offset + 16), schedule);
+      out.set(block, offset);
+    }
+    const pad = out[out.length - 1];
+    const end = pad >= 1 && pad <= 16 ? out.length - pad : out.length;
+    return bytesToText(out.subarray(0, end));
+  }
+
   items(data, ctx) {
     const list = Array.isArray(data.content) ? data.content : (Array.isArray(data.list) ? data.list : []);
     return list.filter(item => /^\d+$/.test(String(item.id || ''))).map(item => ({
@@ -155,13 +466,34 @@ export default class extends Extension {
     }));
   }
 
+  // Browsing channels, mirroring the Aidoku v3 listings (res/source.json):
+  // four sort orders over the whole catalogue, then the same orders narrowed to
+  // the site's own category slugs (res/filters.json). The key carries both parts
+  // as "order|category" so latest() can rebuild the filter request.
   async channels() {
-    return [{ key: 'mr', title: '最新漫画' }, { key: 'mv', title: '最多观看' }, { key: 'tf', title: '最多喜欢' }];
+    const orders = [
+      { id: 'mr', title: '最近更新' },
+      { id: 'tf', title: '最多愛心' },
+      { id: 'mp', title: '最多圖片' },
+      { id: 'mv', title: '總排名' },
+    ];
+    const channels = orders.map((order) => ({ key: order.id + '|', title: order.title }));
+    for (const category of JM_CATEGORIES) {
+      channels.push({ key: 'mr|' + category.id, title: '分類：' + category.title });
+    }
+    return channels;
   }
 
   async latest(page, channel) {
-    const order = ['mr', 'mv', 'tf'].includes(channel) ? channel : 'mr';
-    const { data, ctx } = await this.api('/categories/filter?o=' + order + '&page=' + Math.max(1, Number(page) || 1));
+    const key = String(channel === undefined || channel === null ? '' : channel).trim();
+    const [rawOrder, rawCategory] = key.split('|');
+    const order = JM_ORDERS.includes(rawOrder) ? rawOrder : 'mr';
+    const category = JM_CATEGORY_IDS.includes(rawCategory) ? rawCategory : '';
+    const number = Math.max(1, Number(page) || 1);
+    const path = '/categories/filter?o=' + order
+      + (category ? '&c=' + encodeURIComponent(category) : '')
+      + '&page=' + number;
+    const { data, ctx } = await this.api(path);
     return this.items(data, ctx);
   }
 
@@ -213,12 +545,40 @@ export default class extends Extension {
 
   async watch(url) {
     const id = this.id(url, 'photo');
-    const { data, ctx } = await this.api('/chapter?id=' + id);
-    const epId = /^\d+$/.test(String(data.id || '')) ? String(data.id) : id;
-    const images = Array.isArray(data.images) ? data.images : [];
-    const urls = images.filter(name => typeof name === 'string' && /^[^/?#]+\.(?:jpe?g|png|webp|gif)$/i.test(name))
-      .map(name => ctx.cdn + '/media/photos/' + epId + '/' + encodeURIComponent(name) + '#fusion-jmcomic=' + epId);
-    if (!urls.length) throw new Error('该章节没有可读取的图片');
-    return { urls, headers: JM_HEADERS };
+    // Some mirrors answer the chapter call with a valid envelope but an empty
+    // image list (measured: cdnutc.club returned 0 while cdnutc.cc and
+    // cdngwc.net returned 92 for the same chapter), so an empty list moves on to
+    // the next mirror before reporting a failure.
+    let lastEmpty = null;
+    const tried = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const ctx = attempt === 0 ? await this.context() : await this.context(tried[tried.length - 1]);
+      tried.push(ctx.host);
+      const { data } = await this.api('/chapter?id=' + id);
+      const epId = /^\d+$/.test(String(data.id || '')) ? String(data.id) : id;
+      const images = Array.isArray(data.images) ? data.images : [];
+      const urls = images.filter(name => typeof name === 'string' && /^[A-Za-z0-9._-]+\.(?:jpe?g|png|webp|gif)$/i.test(name))
+        .map(name => ctx.cdn + '/media/photos/' + epId + '/' + encodeURIComponent(name) + '#fusion-jmcomic=' + epId);
+      if (urls.length) return { urls, headers: JM_HEADERS };
+      lastEmpty = data;
+    }
+    throw new Error(await this.emptyChapterReason(id, lastEmpty));
+  }
+
+  // An empty chapter is usually a paid or withdrawn work rather than a broken
+  // read, so the album is asked why: Aidoku's v3 source does the same and reports
+  // the paywall instead of a generic failure.
+  async emptyChapterReason(epId, chapter) {
+    try {
+      const albumId = String((chapter && chapter.series_id) || '').trim();
+      if (/^\d+$/.test(albumId) && albumId !== '0') {
+        const album = (await this.api('/album?id=' + albumId)).data || {};
+        const price = Number(album.price) || 0;
+        if (price > 0 && !album.purchased) return '该章节需要购买后才能阅读（售价 ' + price + '）。';
+      }
+    } catch (error) {
+      // fall through to the plain message
+    }
+    return '该章节没有可读取的图片，可能已下架或需要登录购买。';
   }
 }
