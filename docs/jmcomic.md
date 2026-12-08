@@ -1,8 +1,33 @@
-# 禁漫天堂 v1.3.0
+# 禁漫天堂 v1.4.0
 
 协议参考 [Aidoku 的 zh.jmcomic](https://github.com/Aidoku-Community/sources/tree/main/sources/zh.jmcomic)（v3）。
 
+## v1.4.0：评论
+
+站点每个**作品**有一个评论串（不是每章一个）：
+
+```
+GET /forum?mode=manhua&aid=<albumId>&page=<n>
+-> { list: [ { CID, nickname, username, content, addtime, likes, parent_CID, photo } ], total }
+```
+
+| 字段 | 处理 |
+| --- | --- |
+| `content` | HTML，去掉标签与内联样式，保留换行和图片 URL |
+| `nickname` / `username` | 优先昵称，为空回退账号名，再为空显示「匿名读者」 |
+| `addtime` | 已是可读日期（如 `Dec 08, 2026`），直接使用 |
+| `parent_CID` | 非 0 表示回复，正文前加「回复 #父ID」 |
+| `likes` | 作为 `liked` 返回 |
+| `photo` | 头像文件名，未使用 |
+
+每页 10 条，`hasMore` 按固定页大小计算（`page * 10 < total`），短尾页不会误报还有更多。
+
+插件声明 `@comments work`（作品级）。嵌套回复请求（带 `parentId`）直接返回空、不消耗网络——该接口把回复内联在同一次响应里。
+
+实测：作品 1114751 共 5000 条，每页 10 条，翻页正常。
+
 ## v1.3.0：消除卡顿 + 排行频道
+
 
 ### 卡顿的真正来源
 
@@ -82,7 +107,7 @@ AES-256 密钥：`md5(ts + "185Hcomic3PAPP7R")` 的 32 个 ASCII 字符。
 
 ## 验证
 
-离线 18 项（`tests/jmcomic_test.mjs`）：md5 向量、AES-256 往返、33 频道与 key 唯一性、排行 token 拼装、series 解析排序、单章降级、图片 URL、镜像记忆、付费提示、调用预算、预算重置、章节上限、地址校验。
+离线 24 项（`tests/jmcomic_test.mjs`）：md5 向量、AES-256 往返、33 频道与 key 唯一性、排行 token 拼装、series 解析排序、单章降级、图片 URL、镜像记忆、付费提示、调用预算、预算重置、章节上限、地址校验、评论 HTML 清理与分页、嵌套请求短路、评论图片、非法 ID 与页码。
 
 联网实测：33 频道、80 条/页、三排行返回不同内容、阅读 92/82/73 张图。
 

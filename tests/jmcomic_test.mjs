@@ -298,3 +298,83 @@ test('work and chapter urls are parsed and foreign hosts refused', () => {
   assert.throws(() => source.id('/album/abc', 'album'), /无效/);
   assert.throws(() => source.id('', 'album'), /无效/);
 });
+
+// ---------- comments ----------
+
+test('comments read the work thread and strip its html', async () => {
+  const source = extension();
+  const paths = [];
+  source.beginOperation();
+  source.context = async () => ({ host: 'h', cdn: 'https://cdn.example' });
+  source.apiOn = async (host, path) => {
+    paths.push(path);
+    return {
+      total: 25,
+      list: [
+        { CID: '900', nickname: '\u7532', username: 'a', addtime: 'Dec 08, 2026', likes: '3',
+          parent_CID: '0', content: "<div style='x'>\u9084\u5187\u5b8c\u7d50\u55ce</div>" },
+        { CID: '901', nickname: '', username: 'b', addtime: 'Dec 07, 2026', likes: '0',
+          parent_CID: '0', content: '<div>\u7b2c\u4e00\u884c<br>\u7b2c\u4e8c\u884c</div>' },
+      ],
+    };
+  };
+
+  const result = await source.comments('/album/1114751', '', 1, null);
+  assert.equal(result.total, 25);
+  assert.equal(result.hasMore, true);
+  assert.equal(result.comments.length, 2);
+  assert.equal(result.comments[0].text, '\u9084\u5187\u5b8c\u7d50\u55ce');
+  assert.equal(result.comments[1].text, '\u7b2c\u4e00\u884c\n\u7b2c\u4e8c\u884c');
+  assert.equal(result.comments[0].username, '\u7532');
+  assert.equal(result.comments[1].username, 'b');
+  assert.equal(result.comments[0].liked, 3);
+  assert.match(paths[0], /\/forum\?mode=manhua&aid=1114751&page=1/);
+});
+
+test('comments page through and stop at the end', async () => {
+  const source = extension();
+  const asked = [];
+  source.context = async () => ({ host: 'h', cdn: 'https://cdn.example' });
+  source.apiOn = async (host, path) => {
+    asked.push(path);
+    const page = Number((path.match(/page=(\d+)/) || [])[1]);
+    const list = Array.from({ length: 10 }, (_, index) => ({
+      CID: String(page * 100 + index), nickname: 'n', addtime: '', parent_CID: '0', content: 'x',
+    }));
+    return { total: 15, list: page === 2 ? list.slice(0, 5) : list };
+  };
+  const second = await source.comments('/album/1', '', 2, null);
+  assert.match(asked[0], /page=2/);
+  // 2 pages * 10 = 20 >= 15, so nothing more
+  assert.equal(second.hasMore, false);
+});
+
+test('a nested comment request does not hit the network', async () => {
+  const source = extension();
+  source.context = async () => { throw new Error('should not be called'); };
+  const result = await source.comments('/album/1', '', 1, '42');
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { comments: [], total: 0, hasMore: false });
+});
+
+test('a comment carrying an image keeps its url', async () => {
+  const source = extension();
+  source.context = async () => ({ host: 'h', cdn: 'https://cdn.example' });
+  source.apiOn = async () => ({
+    total: 1,
+    list: [{ CID: '1', nickname: 'n', addtime: '', parent_CID: '0',
+      content: '<div>\u770b\u8fd9\u4e2a<img src="https://cdn.example/a.jpg">\u56fe</div>' }],
+  });
+  const result = await source.comments('/album/1', '', 1, null);
+  assert.deepEqual(Array.from(result.comments[0].images), ['https://cdn.example/a.jpg']);
+  assert.equal(result.comments[0].text, '\u770b\u8fd9\u4e2a\u56fe');
+});
+
+test('comment urls reject a non numeric work id', async () => {
+  const source = extension();
+  await assert.rejects(source.comments('/album/abc', '', 1, null), /\u65e0\u6548/);
+});
+
+test('an invalid comment page is refused', async () => {
+  const source = extension();
+  await assert.rejects(source.comments('/album/1', '', 0, null), /\u65e0\u6548/);
+});

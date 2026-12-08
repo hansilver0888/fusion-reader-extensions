@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         禁漫天堂
-// @version      v1.3.0
+// @version      v1.4.0
 // @author       FusionReader
 // @lang         zh-cn
 // @license      MIT
@@ -10,6 +10,7 @@
 // @webSite      https://18comic.vip
 // @nsfw         true
 // @network      auto
+// @comments     work
 // ==/MiruExtension==
 // API protocol and image reconstruction adapted from Aidoku Community's
 // zh.jmcomic source (MIT). See assets/licenses/Aidoku-sources-MIT.txt.
@@ -75,6 +76,8 @@ const JM_MAX_CALLS_PER_OPERATION = 8;
 const JM_MAX_CHAPTERS = 2000;
 // The refresh list rarely changes; keeping it avoids three round trips per start.
 const JM_DOMAIN_TTL_MS = 10 * 60 * 1000;
+// /forum returns ten posts a page; the paging maths uses this, not the row count.
+const JM_COMMENT_PAGE_SIZE = 10;
 
 // Resolve with the first promise that succeeds, without waiting for the slowest
 // one. Promise.any is ES2021 and may be missing from the embedded engine.
@@ -706,5 +709,82 @@ export default class extends Extension {
       // fall through to the plain message
     }
     return '该章节没有可读取的图片，可能已下架或需要登录购买。';
+  }
+
+  // ---------- comments ----------
+  // The site keeps one comment thread per work (not per chapter), served by
+  //   /forum?mode=manhua&aid=<albumId>&page=<n>   -> { list, total }
+  // Each item carries nickname/username, an html `content`, a readable `addtime`,
+  // a `photo` avatar and `parent_CID` (0 for a top level post). Ten items a page.
+
+  async comments(workUrl, chapterUrl, page, parentId) {
+    this.beginOperation();
+    const id = this.id(workUrl || chapterUrl, 'album');
+    const number = Number(page === undefined || page === null ? 1 : page);
+    if (!Number.isSafeInteger(number) || number < 1) throw new Error('无效的评论页码。');
+
+    // The api has no reply endpoint of its own; replies come back inline with a
+    // parent_CID, so a nested request simply yields nothing more.
+    if (parentId) return { comments: [], total: 0, hasMore: false };
+
+    const data = (await this.api('/forum?mode=manhua&aid=' + id + '&page=' + number)).data || {};
+    const list = Array.isArray(data.list) ? data.list : [];
+    const total = Number(data.total) || 0;
+    const comments = [];
+    for (const item of list) {
+      if (!item) continue;
+      const parent = String(item.parent_CID || '0');
+      comments.push({
+        id: String(item.CID || ''),
+        username: String(item.nickname || item.username || '').trim() || '匿名读者',
+        time: String(item.addtime || '').trim(),
+        text: this.commentText(item.content),
+        images: this.commentImages(item.content),
+        // a reply is shown by the app as a nested post
+        replyCount: 0,
+        liked: Number(item.likes) || 0,
+      });
+      // keep the parent id visible on the text side for replies, since the model
+      // has no field for it
+      if (parent !== '0') {
+        const last = comments[comments.length - 1];
+        last.text = '回复 #' + parent + (last.text ? '\n' + last.text : '');
+      }
+    }
+
+    // The site pages ten at a time; the count comes from the page size rather than
+    // the number of rows returned, so a short last page still reports no more.
+    const pageSize = JM_COMMENT_PAGE_SIZE;
+    return {
+      comments,
+      total,
+      hasMore: number * pageSize < total,
+    };
+  }
+
+  // `content` is html with inline styles and sometimes <img>/<br>; keep the words
+  // and drop everything else.
+  commentText(html) {
+    const source = String(html || '');
+    if (!source) return '';
+    return this.decodeEntities(
+      source
+        .replace(/<\s*br\s*\/?\s*>/gi, '\n')
+        .replace(/<\/\s*(?:p|div|li)\s*>/gi, '\n')
+        .replace(/<[^>]*>/g, '')
+    )
+      .replace(/[ \t\u00a0]+/g, ' ')
+      .replace(/\s*\n\s*/g, '\n')
+      .replace(/\n{2,}/g, '\n')
+      .trim();
+  }
+
+  commentImages(html) {
+    const found = [];
+    for (const match of String(html || '').matchAll(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)) {
+      const url = match[1].trim();
+      if (/^https?:\/\//i.test(url)) found.push(url);
+    }
+    return [...new Set(found)];
   }
 }
