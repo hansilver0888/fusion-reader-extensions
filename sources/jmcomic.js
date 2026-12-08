@@ -1,6 +1,6 @@
 // ==MiruExtension==
 // @name         禁漫天堂
-// @version      v1.1.0
+// @version      v1.2.0
 // @author       FusionReader
 // @lang         zh-cn
 // @license      MIT
@@ -62,6 +62,13 @@ const JM_CATEGORIES = [
   { id: 'meiman_other', title: 'English／Other' },
 ];
 const JM_CATEGORY_IDS = JM_CATEGORIES.map((category) => category.id);
+
+// The plugin runs on the host thread, so every loop is bounded: one operation
+// may spend at most this many api calls, and a mirror that answers without
+// images is remembered instead of being retried on the next chapter.
+const JM_MAX_CALLS_PER_OPERATION = 8;
+// Chapters listed in detail(); the site's own page also caps its list.
+const JM_MAX_CHAPTERS = 2000;
 
 // ---------- byte helpers ----------
 
@@ -203,17 +210,32 @@ function aesXtime(value) {
   return ((value << 1) ^ (value & 0x80 ? 0x1b : 0)) & 0xff;
 }
 
-function aesMul(a, b) {
-  let result = 0;
-  let x = a;
-  let y = b;
-  while (y) {
-    if (y & 1) result ^= x;
-    x = aesXtime(x);
-    y >>= 1;
+// InvMixColumns only ever multiplies by 9, 11, 13 and 14, so those four
+// products are tabulated once. The naive shift-and-xor loop cost ~400ms per
+// 27kb response, which blocked the host thread and froze the app.
+const AES_MUL9 = new Uint8Array(256);
+const AES_MUL11 = new Uint8Array(256);
+const AES_MUL13 = new Uint8Array(256);
+const AES_MUL14 = new Uint8Array(256);
+(function buildMulTables() {
+  const multiply = (a, b) => {
+    let result = 0;
+    let x = a;
+    let y = b;
+    while (y) {
+      if (y & 1) result ^= x;
+      x = aesXtime(x);
+      y >>= 1;
+    }
+    return result & 0xff;
+  };
+  for (let value = 0; value < 256; value += 1) {
+    AES_MUL9[value] = multiply(value, 9);
+    AES_MUL11[value] = multiply(value, 11);
+    AES_MUL13[value] = multiply(value, 13);
+    AES_MUL14[value] = multiply(value, 14);
   }
-  return result & 0xff;
-}
+})();
 
 // aes-256 key schedule: 14 rounds, 240 bytes
 function aesExpandKey256(key) {
@@ -277,10 +299,10 @@ function aesInvMixColumns(state) {
     const a1 = state[i + 1];
     const a2 = state[i + 2];
     const a3 = state[i + 3];
-    state[i] = aesMul(a0, 14) ^ aesMul(a1, 11) ^ aesMul(a2, 13) ^ aesMul(a3, 9);
-    state[i + 1] = aesMul(a0, 9) ^ aesMul(a1, 14) ^ aesMul(a2, 11) ^ aesMul(a3, 13);
-    state[i + 2] = aesMul(a0, 13) ^ aesMul(a1, 9) ^ aesMul(a2, 14) ^ aesMul(a3, 11);
-    state[i + 3] = aesMul(a0, 11) ^ aesMul(a1, 13) ^ aesMul(a2, 9) ^ aesMul(a3, 14);
+    state[i] = AES_MUL14[a0] ^ AES_MUL11[a1] ^ AES_MUL13[a2] ^ AES_MUL9[a3];
+    state[i + 1] = AES_MUL9[a0] ^ AES_MUL14[a1] ^ AES_MUL11[a2] ^ AES_MUL13[a3];
+    state[i + 2] = AES_MUL13[a0] ^ AES_MUL9[a1] ^ AES_MUL14[a2] ^ AES_MUL11[a3];
+    state[i + 3] = AES_MUL11[a0] ^ AES_MUL13[a1] ^ AES_MUL9[a2] ^ AES_MUL14[a3];
   }
 }
 
@@ -300,6 +322,31 @@ function aesDecryptBlock256(block, schedule) {
 }
 
 export default class extends Extension {
+  // Session state. `emptyImageHosts` remembers mirrors that answer with no
+  // images, and `budget` caps how many api calls one operation may spend: the
+  // plugin runs on the host thread, so an unbounded retry loop freezes the app
+  // instead of failing.
+  state() {
+    if (!this._state) {
+      this._state = { emptyImageHosts: new Set(), budget: 0, pages: new Map() };
+    }
+    return this._state;
+  }
+
+  // Reset the per-operation call budget. Every public entry point starts with a
+  // fresh allowance so one slow listing cannot starve the next read.
+  beginOperation() {
+    const state = this.state();
+    state.budget = JM_MAX_CALLS_PER_OPERATION;
+    return state;
+  }
+
+  spendCall() {
+    const state = this.state();
+    if (state.budget <= 0) throw new Error('请求次数超过本次操作上限，已停止以避免软件卡死。请稍后重试。');
+    state.budget -= 1;
+  }
+
   async load() {
     await this.registerSetting({
       key: 'apiDomain', title: '接口域名（可选）', type: 'input', defaultValue: '',
@@ -311,6 +358,7 @@ export default class extends Extension {
     });
     this._context = null;
     this._connecting = null;
+    this.state();
   }
 
   object(value) {
@@ -353,6 +401,7 @@ export default class extends Extension {
     // fresh timestamp turns that into a normal read instead of a failed chapter.
     let lastError;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      this.spendCall();
       try {
         return await this.apiOnce(host, path);
       } catch (error) {
@@ -485,6 +534,7 @@ export default class extends Extension {
   }
 
   async latest(page, channel) {
+    this.beginOperation();
     const key = String(channel === undefined || channel === null ? '' : channel).trim();
     const [rawOrder, rawCategory] = key.split('|');
     const order = JM_ORDERS.includes(rawOrder) ? rawOrder : 'mr';
@@ -506,6 +556,7 @@ export default class extends Extension {
   }
 
   async search(keyword, page) {
+    this.beginOperation();
     const query = String(keyword || '').trim();
     if (!query) return [];
     if (Number(page) <= 1 && (/^\d+$/.test(query) || /\/album\/\d+/.test(query))) {
@@ -520,6 +571,7 @@ export default class extends Extension {
   async searchAuthor(author, page) { return this.search(author.name, page); }
 
   async detail(url) {
+    this.beginOperation();
     const id = this.id(url, 'album');
     const { data, ctx } = await this.api('/album?id=' + id);
     if (!String(data.name || '').trim()) throw new Error('作品不存在或暂时无法访问');
@@ -533,7 +585,10 @@ export default class extends Extension {
       }).map((chapter, index) => ({
         name: String(chapter.name || '').trim() || '第 ' + (index + 1) + ' 话',
         url: '/photo/' + chapter.id,
-      }));
+      }))
+      // a work with thousands of entries would build a list the app then has to
+      // lay out; the newest slice is what a reader opens anyway
+      .slice(-JM_MAX_CHAPTERS);
     const names = Array.isArray(data.author) ? data.author : [data.author];
     return {
       title: String(data.name), cover: this.cover(ctx.cdn, id),
@@ -544,23 +599,42 @@ export default class extends Extension {
   }
 
   async watch(url) {
+    this.beginOperation();
     const id = this.id(url, 'photo');
     // Some mirrors answer the chapter call with a valid envelope but an empty
     // image list (measured: cdnutc.club returned 0 while cdnutc.cc and
-    // cdngwc.net returned 92 for the same chapter), so an empty list moves on to
-    // the next mirror before reporting a failure.
+    // cdngwc.net returned 92 for the same chapter). A mirror that does that is
+    // remembered for the session and skipped from then on — retrying the whole
+    // rotation on every chapter was what made the app stall.
+    const state = this.state();
     let lastEmpty = null;
-    const tried = [];
+    let ctx = await this.context();
+
+    // start from a mirror that is not known to be image-less
+    if (state.emptyImageHosts.has(ctx.host)) {
+      try {
+        const preferred = await this.context(ctx.host);
+        if (preferred.host !== ctx.host) ctx = preferred;
+      } catch (error) {
+        // keep the current one; the loop below will still try
+      }
+    }
+
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const ctx = attempt === 0 ? await this.context() : await this.context(tried[tried.length - 1]);
-      tried.push(ctx.host);
       const { data } = await this.api('/chapter?id=' + id);
       const epId = /^\d+$/.test(String(data.id || '')) ? String(data.id) : id;
       const images = Array.isArray(data.images) ? data.images : [];
-      const urls = images.filter(name => typeof name === 'string' && /^[A-Za-z0-9._-]+\.(?:jpe?g|png|webp|gif)$/i.test(name))
+      const urls = images
+        .filter(name => typeof name === 'string' && /^[A-Za-z0-9._-]+\.(?:jpe?g|png|webp|gif)$/i.test(name))
         .map(name => ctx.cdn + '/media/photos/' + epId + '/' + encodeURIComponent(name) + '#fusion-jmcomic=' + epId);
       if (urls.length) return { urls, headers: JM_HEADERS };
+
+      // remember this mirror gives no images and move to the next one
       lastEmpty = data;
+      state.emptyImageHosts.add(ctx.host);
+      const next = await this.context(ctx.host);
+      if (next.host === ctx.host || state.emptyImageHosts.has(next.host)) break;
+      ctx = next;
     }
     throw new Error(await this.emptyChapterReason(id, lastEmpty));
   }

@@ -186,6 +186,91 @@ test('a paywalled chapter is reported as such', async () => {
   await assert.rejects(source.watch('/photo/200'), /需要购买后才能阅读/);
 });
 
+// ---------- bounded work (the app freezes if these loops are unbounded) ----------
+
+test('one operation cannot spend more calls than its budget', async () => {
+  const source = extension();
+  let calls = 0;
+  source.apiOnce = async () => { calls += 1; throw new Error('HTTP 500'); };
+  source.beginOperation();
+  // each attempt costs one call; after the budget is gone the next one refuses
+  let stopped = false;
+  for (let i = 0; i < 50; i += 1) {
+    try {
+      await source.apiOn('h', '/album?id=1');
+    } catch (error) {
+      if (/请求次数超过本次操作上限/.test(String(error.message))) { stopped = true; break; }
+    }
+  }
+  assert.equal(stopped, true, 'the budget must eventually refuse the call');
+  assert.ok(calls <= 8, 'calls must stay within the budget, got ' + calls);
+});
+
+test('a fresh operation gets its own budget', async () => {
+  const source = extension();
+  source.apiOnce = async () => ({ ok: true });
+  source.beginOperation();
+  for (let i = 0; i < 6; i += 1) await source.apiOn('h', '/album?id=1');
+  // a new operation must not inherit the spent budget
+  source.beginOperation();
+  const result = await source.apiOn('h', '/album?id=1');
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { ok: true });
+});
+
+test('a mirror that returns no images is remembered, not retried every chapter', async () => {
+  const source = extension();
+  const asked = [];
+  let host = 'empty.example';
+  source.context = async (exclude) => {
+    if (!exclude) host = 'empty.example';
+    else host = 'good.example';
+    return { host, cdn: 'https://cdn.' + host, config: '|3', time: Date.now() };
+  };
+  source.api = async () => {
+    asked.push(host);
+    return { data: { id: '200', images: host === 'good.example' ? ['00001.webp'] : [] } };
+  };
+
+  // first read rotates to the working mirror
+  const first = await source.watch('/photo/200');
+  assert.equal(first.urls.length, 1);
+  assert.ok(source.state().emptyImageHosts.has('empty.example'));
+
+  // the second read must not ask the empty mirror again
+  const before = asked.filter((value) => value === 'empty.example').length;
+  await source.watch('/photo/201');
+  const after = asked.filter((value) => value === 'empty.example').length;
+  assert.equal(after, before, 'the empty mirror must not be retried');
+});
+
+test('detail caps the chapter list so a huge work cannot stall the list', async () => {
+  const source = extension();
+  source.context = async () => ({ host: 'h', cdn: 'https://cdn.example' });
+  source.apiOn = async () => ({
+    id: '100',
+    name: '超長作品',
+    series: Array.from({ length: 2600 }, (_, index) => ({ id: String(index + 1), name: '', sort: String(index + 1) })),
+  });
+  const detail = await source.detail('/album/100');
+  assert.ok(detail.episodes[0].urls.length <= 2000, 'got ' + detail.episodes[0].urls.length);
+  // the newest entries are the ones kept
+  const last = detail.episodes[0].urls[detail.episodes[0].urls.length - 1];
+  assert.equal(last.url, '/photo/2600');
+});
+
+test('the aes lookup tables match the reference multiply', () => {
+  // 9, 11, 13 and 14 are the only multipliers InvMixColumns needs; a wrong table
+  // would break every decrypt, so a few round trips stand in for the table itself
+  const source = extension();
+  const key = crypto.createHash('md5').update('table-check').digest('hex');
+  for (let round = 0; round < 4; round += 1) {
+    const plain = 'x'.repeat(round * 33) + 'table ' + round;
+    const cipher = crypto.createCipheriv('aes-256-ecb', Buffer.from(key, 'utf8'), null);
+    const encrypted = Buffer.concat([cipher.update(Buffer.from(plain, 'utf8')), cipher.final()]);
+    assert.equal(source.aesEcbDecrypt(encrypted.toString('base64'), key), plain, 'round ' + round);
+  }
+});
+
 test('work and chapter urls are parsed and foreign hosts refused', () => {
   const source = extension();
   assert.equal(source.id('/album/123', 'album'), '123');
